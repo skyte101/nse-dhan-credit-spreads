@@ -1,5 +1,45 @@
-git add .github\workflows\eod_scan.yml
-git commit -m "ci: add EOD credit spread scan workflow"
-git branch -M main
-git remote add origin https://github.com/skyte101/nse-dhan-credit-spreads.git
-git push -u origin main --tags
+name: 1. EOD Credit Spread Scan (3:50 PM IST)
+
+on:
+  schedule:
+    - cron: '20 10 * * 1-5'   # 10:20 UTC = 3:50 PM IST (Mon-Fri)
+  workflow_dispatch:          # Allows manual test run from GitHub Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  eod-scan:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: .
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      GITHUB_REPO_URL: https://github.com/${{ github.repository }}/edit/main/data/daily_review_queue.csv
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run EOD Daily 25/45 EMA Credit Spread Scanner
+        run: python -m runners.run_eod_scan
+
+      - name: Commit and push updated daily_review_queue.csv
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/daily_review_queue.csv
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(eod): update daily_review_queue.csv [skip ci]"
+            git push
+          else
+            echo "No changes to daily_review_queue.csv"
+          fi
