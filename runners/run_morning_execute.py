@@ -1,0 +1,226 @@
+import datetime
+import pytz
+from adapters.broker_dhan import DhanBrokerAdapter
+from adapters.notifier_ntfy import NtfyNotifier
+from adapters.storage_csv import CsvStorageAdapter
+from config import DRY_RUN, MORNING_CUTOFF_HOUR, MORNING_CUTOFF_MINUTE
+from core.lifecycle_rules import build_fill_record
+from core.risk_sizer import (
+    build_idempotency_key,
+    check_portfolio_eligibility,
+    validate_and_size_spread,
+)
+
+
+def run_morning_execute(
+    broker: DhanBrokerAdapter | None = None,
+    storage: CsvStorageAdapter | None = None,
+    notifier: NtfyNotifier | None = None,
+    now_ist: datetime.datetime | None = None,
+    enforce_cutoff: bool = True,
+) -> list[str]:
+    broker = broker or DhanBrokerAdapter(dry_run=DRY_RUN)
+    storage = storage or CsvStorageAdapter()
+    notifier = notifier or NtfyNotifier()
+
+    ist = pytz.timezone("Asia/Kolkata")
+    now_ist = now_ist or datetime.datetime.now(ist)
+    today_dt = now_ist.date()
+    today_str = today_dt.strftime("%Y-%m-%d")
+    print(f"=== Morning Execution Started ({now_ist.strftime('%Y-%m-%d %H:%M IST')} | DRY_RUN={broker.dry_run}) ===")
+
+    # 1. Cron drift guard: refuse new entries after 10:45 AM IST
+    if enforce_cutoff and (
+        now_ist.hour > MORNING_CUTOFF_HOUR
+        or (now_ist.hour == MORNING_CUTOFF_HOUR and now_ist.minute > MORNING_CUTOFF_MINUTE)
+    ):
+        msg = (
+            f"Morning executor triggered late at {now_ist.strftime('%H:%M IST')} "
+            f"(cutoff {MORNING_CUTOFF_HOUR}:{MORNING_CUTOFF_MINUTE:02d} IST). Skipping entries."
+        )
+        print(f"[CUTOFF GUARD] {msg}")
+        notifier.send(title="Morning Execution Skipped (Late Cron)", message=msg, priority=4, tags="warning")
+        return []
+
+    # 2. Load & sanitize approved TRADE rows from daily_review_queue.csv
+    approved_rows, parse_warnings = storage.read_approved_queue_rows()
+    for w in parse_warnings:
+        print(f"[CSV WARNING] {w}")
+
+    if not approved_rows:
+        print("No approved TRADE rows found in review queue.")
+        if parse_warnings:
+            notifier.send(
+                title="Morning Queue Parse Warnings (0 Trades Executed)",
+                message="\n".join(parse_warnings),
+                priority=4,
+                tags="warning",
+            )
+        storage.clear_review_queue()
+        return []
+
+    # 3. Load current journal positions (for max 5 slots / max 2 sector caps) & idempotency ledger
+    journal_records = storage.load_journal_records()
+    open_records = [r for r in journal_records if r.status.upper() == "OPEN"]
+    open_symbols = [r.symbol for r in open_records]
+    sector_counts: dict[str, int] = {}
+    for r in open_records:
+        sector_counts[r.sector] = sector_counts.get(r.sector, 0) + 1
+
+    recorded_keys = storage.get_recorded_idempotency_keys()
+
+    # 4. Connect to DhanHQ (mint fresh 24-hr token via TOTP)
+    broker.connect()
+
+    executed_summaries: list[str] = []
+    skipped_reasons: list[str] = list(parse_warnings)
+
+    for row in approved_rows:
+        sym = row["Symbol"].strip().upper()
+        sector = (row.get("Sector") or "UNCLASSIFIED").strip().upper()
+        strategy = row["Strategy"].strip().upper()
+        tier = row.get("Setup_Tier", "TIER_B_POST_PIVOT").strip()
+        conviction = row.get("Conviction_1_to_5", "").strip()
+        target_short = float(row["Short_Strike"])
+        target_hedge = float(row["Hedge_Strike"])
+
+        # Portfolio & sector concentration gate
+        eligible, elig_msg = check_portfolio_eligibility(sym, sector, open_symbols, sector_counts)
+        if not eligible:
+            print(f"[SKIP PORTFOLIO] {elig_msg}")
+            skipped_reasons.append(elig_msg)
+            continue
+
+        try:
+            under_id, lot_size = broker.get_underlying_and_lot_info(sym)
+            expiry, dte = broker.select_target_expiry(under_id, today_dt)
+            is_call = strategy == "BEAR_CALL_SPREAD"
+            chain_quotes = broker.fetch_option_chain_quotes(sym, under_id, expiry, is_call=is_call)
+        except Exception as exc:
+            err_msg = f"{sym}: Broker chain/expiry fetch failed ({exc})"
+            print(f"[SKIP BROKER] {err_msg}")
+            skipped_reasons.append(err_msg)
+            continue
+
+        # Stage 2 live option-chain liquidity, yield >= 8.0%, and 1-lot <= ₹55k risk gate
+        plan, plan_msg = validate_and_size_spread(
+            trade_date=today_str,
+            symbol=sym,
+            sector=sector,
+            strategy=strategy,
+            tier=tier,
+            expiry=expiry,
+            dte=dte,
+            lot_size=lot_size,
+            target_short_strike=target_short,
+            target_hedge_strike=target_hedge,
+            chain_quotes=chain_quotes,
+            conviction=conviction,
+        )
+        if plan is None:
+            print(f"[SKIP GATE] {plan_msg}")
+            skipped_reasons.append(plan_msg)
+            continue
+
+        # Idempotency check before firing any live order
+        if plan.idempotency_key in recorded_keys:
+            dup_msg = f"{sym}: Duplicate order blocked by idempotency ledger ({plan.idempotency_key})."
+            print(f"[SKIP DUPLICATE] {dup_msg}")
+            skipped_reasons.append(dup_msg)
+            continue
+
+        # 5. Place hedge-first spread orders & audit fills 15s later
+        exec_res = broker.execute_hedge_first_spread(plan)
+        h_status = str(exec_res["hedge_status"])
+        s_status = str(exec_res["short_status"])
+        h_fill = float(exec_res["hedge_fill_px"])
+        s_fill = float(exec_res["short_fill_px"])
+        orphan = bool(exec_res["orphan_warning"])
+
+        both_filled = h_status in ("TRADED", "DRY_RUN_FILLED") and s_status in ("TRADED", "DRY_RUN_FILLED")
+
+        storage.append_ledger_entry({
+            "Idempotency_Key": plan.idempotency_key,
+            "Timestamp_IST": now_ist.strftime("%Y-%m-%d %H:%M:%S"),
+            "Symbol": plan.symbol,
+            "Strategy": plan.strategy,
+            "Short_SecID": plan.short_sec_id,
+            "Hedge_SecID": plan.hedge_sec_id,
+            "Qty": str(plan.qty),
+            "Hedge_Order_Status": h_status,
+            "Short_Order_Status": s_status,
+            "Reconciled_To_Journal": "YES" if both_filled else "NO",
+        })
+        recorded_keys.add(plan.idempotency_key)
+
+        if orphan:
+            notifier.send(
+                title=f"URGENT ORPHAN FILL: {plan.symbol}",
+                message=(
+                    f"Leg mismatch on {plan.symbol} ({plan.short_strike}/{plan.hedge_strike})!\n"
+                    f"Hedge ({plan.hedge_sec_id}): {h_status} | Short ({plan.short_sec_id}): {s_status}\n"
+                    f"Check Dhan app immediately!"
+                ),
+                priority=5,
+                tags="rotating_light",
+            )
+            continue
+
+        if both_filled:
+            fill_rec = build_fill_record(
+                entry_date=today_str,
+                symbol=plan.symbol,
+                sector=plan.sector,
+                tier=plan.tier,
+                strategy=plan.strategy,
+                expiry=plan.expiry,
+                lots=plan.lots,
+                qty=plan.qty,
+                short_strike=plan.short_strike,
+                short_sec_id=plan.short_sec_id,
+                hedge_strike=plan.hedge_strike,
+                hedge_sec_id=plan.hedge_sec_id,
+                short_fill_px=s_fill,
+                hedge_fill_px=h_fill,
+                conviction=plan.conviction,
+            )
+            journal_records.append(fill_rec)
+            open_symbols.append(plan.symbol)
+            sector_counts[plan.sector] = sector_counts.get(plan.sector, 0) + 1
+
+            summary = (
+                f"• {plan.symbol} ({plan.strategy[:9]} | {plan.expiry}): "
+                f"{plan.short_strike}/{plan.hedge_strike} x {plan.qty} qty | "
+                f"Net Cr ₹{fill_rec.actual_net_credit} ({fill_rec.actual_yield_pct}%) | "
+                f"Max Risk ₹{fill_rec.actual_max_risk_inr:,.0f}"
+            )
+            executed_summaries.append(summary)
+            print(f"[FILLED] {summary}")
+        else:
+            skipped_reasons.append(f"{plan.symbol}: Orders not fully traded (Hedge={h_status}, Short={s_status}).")
+
+    # 6. Persist updated journal & clear review queue
+    storage.save_journal_records(journal_records)
+    storage.clear_review_queue()
+
+    # 7. Send consolidated morning execution report via ntfy.sh
+    mode_tag = "[DRY RUN] " if broker.dry_run else ""
+    if executed_summaries or skipped_reasons:
+        body_parts = []
+        if executed_summaries:
+            body_parts.append("Executed Spreads:\n" + "\n".join(executed_summaries))
+        if skipped_reasons:
+            body_parts.append("Skipped / Warnings:\n" + "\n".join(f"- {r}" for r in skipped_reasons))
+        notifier.send(
+            title=f"{mode_tag}Morning Execution: {len(executed_summaries)} Filled, {len(skipped_reasons)} Skipped",
+            message="\n\n".join(body_parts),
+            priority=4 if executed_summaries else 3,
+            tags="moneybag,white_check_mark",
+        )
+
+    print(f"=== Morning Execution Complete: {len(executed_summaries)} spreads filled ===")
+    return executed_summaries
+
+
+if __name__ == "__main__":
+    run_morning_execute()
