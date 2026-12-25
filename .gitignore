@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+*.env
+dhan_fno_scrip_master.csv
+.vscode/
+.idea/
