@@ -1,0 +1,1 @@
+Entry_Date,Symbol,Sector,Tier,Strategy,Expiry,T_Minus_4_Alert,Lots,Qty,Short_Strike,Short_SecID,Hedge_Strike,Hedge_SecID,Actual_Short_Fill,Actual_Hedge_Fill,Actual_Net_Credit,Actual_Yield_%,Actual_Max_Risk_INR,Target_75Pct_Exit_Debit,Conviction_1_to_5,Status,Exit_Date,Exit_Debit,Net_PnL_INR,Exit_Reason
