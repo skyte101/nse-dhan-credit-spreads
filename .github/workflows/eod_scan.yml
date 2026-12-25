@@ -1,0 +1,5 @@
+git add .github\workflows\eod_scan.yml
+git commit -m "ci: add EOD credit spread scan workflow"
+git branch -M main
+git remote add origin https://github.com/skyte101/nse-dhan-credit-spreads.git
+git push -u origin main --tags
