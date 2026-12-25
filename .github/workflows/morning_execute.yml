@@ -1,0 +1,48 @@
+name: 2. Morning Credit Spread Execution (9:25 AM IST)
+
+on:
+  schedule:
+    - cron: '55 3 * * 1-5'    # 03:55 UTC = 9:25 AM IST (Mon-Fri)
+  workflow_dispatch:          # Allows manual test run from GitHub Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  morning-execute:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: .
+      DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+      DHAN_PIN: ${{ secrets.DHAN_PIN }}
+      DHAN_TOTP_SECRET: ${{ secrets.DHAN_TOTP_SECRET }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      DRY_RUN: ${{ vars.DRY_RUN || 'true' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Morning Credit Spread Executor
+        run: python -m runners.run_morning_execute
+
+      - name: Commit and push updated queue, ledger, and trading journal
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/daily_review_queue.csv data/order_ledger.csv data/trading_journal_credit_spreads.csv
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(morning): update queue, order ledger, and journal [skip ci]"
+            git push
+          else
+            echo "No state changes to commit"
+          fi

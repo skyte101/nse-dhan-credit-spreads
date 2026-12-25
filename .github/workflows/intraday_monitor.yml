@@ -1,0 +1,49 @@
+name: 3. Intraday Credit Spread Lifecycle Monitor (12:30 PM & 3:05 PM IST)
+
+on:
+  schedule:
+    - cron: '0 7 * * 1-5'     # 07:00 UTC = 12:30 PM IST (Mon-Fri)
+    - cron: '35 9 * * 1-5'    # 09:35 UTC = 3:05 PM IST (Mon-Fri)
+  workflow_dispatch:          # Allows manual test run from GitHub Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  intraday-monitor:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: .
+      DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+      DHAN_PIN: ${{ secrets.DHAN_PIN }}
+      DHAN_TOTP_SECRET: ${{ secrets.DHAN_TOTP_SECRET }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      DRY_RUN: ${{ vars.DRY_RUN || 'true' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Intraday Lifecycle Monitor & Auto-Reconciliation
+        run: python -m runners.run_intraday_monitor
+
+      - name: Commit and push updated trading_journal_credit_spreads.csv
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/trading_journal_credit_spreads.csv
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(intraday): reconcile trading journal status and PnL [skip ci]"
+            git push
+          else
+            echo "No journal updates to commit"
+          fi
