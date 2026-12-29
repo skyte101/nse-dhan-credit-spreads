@@ -1,4 +1,5 @@
 import datetime
+from pathlib import Path
 import pytz
 from adapters.market_data_yf import MarketDataAdapter
 from adapters.notifier_ntfy import NtfyNotifier
@@ -12,14 +13,26 @@ def run_eod_scan(
     market: MarketDataAdapter | None = None,
     storage: CsvStorageAdapter | None = None,
     notifier: NtfyNotifier | None = None,
+    now_ist: datetime.datetime | None = None,
+    state_path: Path | str = Path("data/eod_last_run.txt"),
 ) -> list[CandidateSetup]:
     market = market or MarketDataAdapter()
     storage = storage or CsvStorageAdapter()
     notifier = notifier or NtfyNotifier()
 
     ist = pytz.timezone("Asia/Kolkata")
-    now_ist = datetime.datetime.now(ist)
-    print(f"=== EOD Credit Spread Scan Started ({now_ist.strftime('%Y-%m-%d %H:%M IST')}) ===")
+    current_ist = now_ist if now_ist is not None else datetime.datetime.now(ist)
+    today_str = current_ist.strftime("%Y-%m-%d")
+    state_file = Path(state_path)
+
+    print(f"=== EOD Credit Spread Scan Started ({current_ist.strftime('%Y-%m-%d %H:%M IST')}) ===")
+
+    # 0. Same-day idempotency guard: prevent delayed crons from overwriting reviewed queues or double-alerting
+    if state_file.exists():
+        last_run_date = state_file.read_text(encoding="utf-8").strip()
+        if last_run_date == today_str:
+            print(f"[IDEMPOTENT SKIP] EOD scan already completed for {today_str}. Skipping duplicate run.")
+            return []
 
     # 1. Discover all active NSE F&O stocks dynamically
     symbols = market.discover_active_fno_symbols(force_refresh=True)
@@ -38,6 +51,7 @@ def run_eod_scan(
             message=str(err),
             priority=5,
             tags="rotating_light",
+            now_ist=current_ist,
         )
         raise
 
@@ -78,8 +92,11 @@ def run_eod_scan(
     # Sort Tier C (Macro Extreme) first, then highest estimated yield %
     shortlisted.sort(key=lambda c: (0 if c.setup_tier == "TIER_C_MACRO_EXTREME" else 1, -c.est_yield_pct))
 
-    # 4. Write review queue CSV & notify via ntfy.sh
+    # 4. Write review queue CSV, record completed scan date & notify via ntfy.sh
     storage.write_review_queue(shortlisted)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(today_str, encoding="utf-8")
+
     review_url = get_github_repo_review_url()
 
     if shortlisted:
@@ -98,6 +115,7 @@ def run_eod_scan(
             priority=4,
             click_url=review_url,
             tags="clipboard,chart_with_upwards_trend",
+            now_ist=current_ist,
         )
     else:
         notifier.send(
@@ -105,6 +123,7 @@ def run_eod_scan(
             message=f"Scanned {len(candles_map)} liquid NSE F&O stocks (VIX {india_vix}). No A+ setups matched all 5 gates.",
             priority=2,
             tags="white_check_mark",
+            now_ist=current_ist,
         )
 
     print(f"=== EOD Scan Complete: {len(shortlisted)} candidates saved to {storage.queue_path} ===")
