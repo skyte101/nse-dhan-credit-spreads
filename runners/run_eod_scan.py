@@ -27,7 +27,16 @@ def run_eod_scan(
 
     print(f"=== EOD Credit Spread Scan Started ({current_ist.strftime('%Y-%m-%d %H:%M IST')}) ===")
 
-    # 0. Same-day idempotency guard: prevent delayed crons from overwriting reviewed queues or double-alerting
+    # 0a. Market-close time guard: NSE closes at 15:30 IST; never run EOD scan during pre-market or live hours
+    market_close_ist = current_ist.replace(hour=15, minute=30, second=0, microsecond=0)
+    if current_ist < market_close_ist:
+        print(
+            f"[TIME GUARD SKIP] Current IST time ({current_ist.strftime('%H:%M')}) is before "
+            f"15:30 IST market close. Aborting EOD scan to protect review queue."
+        )
+        return []
+
+    # 0b. Same-day idempotency guard: prevent delayed crons from overwriting reviewed queues or double-alerting
     if state_file.exists():
         last_run_date = state_file.read_text(encoding="utf-8").strip()
         if last_run_date == today_str:

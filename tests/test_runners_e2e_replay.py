@@ -29,7 +29,14 @@ def test_full_eod_to_morning_to_intraday_reconciliation_replay(tmp_path):
     market.has_earnings_within_days.return_value = False
     market.resolve_sector.return_value = "ENERGY"
 
-    candidates = run_eod_scan(market=market, storage=store, notifier=notifier)
+    eod_ist = ist.localize(datetime.datetime(2026, 12, 30, 15, 50, 0))
+    candidates = run_eod_scan(
+        market=market,
+        storage=store,
+        notifier=notifier,
+        now_ist=eod_ist,
+        state_path=tmp_path / "eod_last_run.txt",
+    )
     assert len(candidates) == 1
     assert candidates[0].symbol == "RELIANCE"
     assert notifier.send.called
