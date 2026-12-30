@@ -1,4 +1,6 @@
+import calendar
 from dataclasses import dataclass
+import datetime
 from typing import Optional
 import numpy as np
 import pandas as pd
@@ -38,6 +40,112 @@ class TelemetryRunRecord:
     drop_spread_gt_12pct: int = 0
     drop_risk_gt_55k: int = 0
     orders_executed: int = 0
+
+
+@dataclass
+class ShadowOutcomeRecord:
+    shadow_id: str
+    scan_date: str
+    symbol: str
+    sector: str
+    strategy: str
+    setup_tier: str
+    spot_close: float
+    short_strike: float
+    hedge_strike: float
+    est_net_credit: float
+    est_yield_pct: float
+    target_expiry: str
+    operator_action: str = "PENDING"
+    morning_gate_result: str = "PENDING_MORNING"
+    status: str = "OPEN"
+    evaluated_date: str = ""
+    extreme_underlying_px: str = ""
+    final_close_px: str = ""
+    shadow_outcome: str = "OPEN"
+
+
+def build_shadow_id(scan_date: str, symbol: str, strategy: str, short_strike: float) -> str:
+    return f"{scan_date}_{symbol.strip().upper()}_{strategy.strip().upper()}_{short_strike:.2f}"
+
+
+def estimate_target_nse_expiry(scan_date_str: str, target_dte: int = 35) -> str:
+    """
+    Approximates the NSE F&O monthly expiry (last Thursday of the target month)
+    around scan_date + target_dte, overwritten later if Dhan chain supplies exact expiry.
+    """
+    base_dt = datetime.date.fromisoformat(scan_date_str)
+    approx_dt = base_dt + datetime.timedelta(days=target_dte)
+
+    def _last_thursday(year: int, month: int) -> datetime.date:
+        last_day = calendar.monthrange(year, month)[1]
+        d = datetime.date(year, month, last_day)
+        offset = (d.weekday() - 3) % 7  # Thursday == 3
+        return d - datetime.timedelta(days=offset)
+
+    expiry = _last_thursday(approx_dt.year, approx_dt.month)
+    if (expiry - base_dt).days < 20:
+        next_month = 1 if approx_dt.month == 12 else approx_dt.month + 1
+        next_year = approx_dt.year + 1 if approx_dt.month == 12 else approx_dt.year
+        expiry = _last_thursday(next_year, next_month)
+    return expiry.isoformat()
+
+
+def build_shadow_record_from_setup(setup: CandidateSetup) -> ShadowOutcomeRecord:
+    return ShadowOutcomeRecord(
+        shadow_id=build_shadow_id(setup.scan_date, setup.symbol, setup.strategy, setup.short_strike),
+        scan_date=setup.scan_date,
+        symbol=setup.symbol.strip().upper(),
+        sector=setup.sector.strip().upper(),
+        strategy=setup.strategy.strip().upper(),
+        setup_tier=setup.setup_tier.strip(),
+        spot_close=float(setup.spot_close),
+        short_strike=float(setup.short_strike),
+        hedge_strike=float(setup.hedge_strike),
+        est_net_credit=float(setup.est_net_credit),
+        est_yield_pct=float(setup.est_yield_pct),
+        target_expiry=estimate_target_nse_expiry(setup.scan_date),
+    )
+
+
+def grade_shadow_outcome(
+    record: ShadowOutcomeRecord,
+    window_df: pd.DataFrame,
+    as_of_date_str: str,
+) -> ShadowOutcomeRecord:
+    """
+    Pure counterfactual grader for an OPEN shadow setup once target_expiry <= as_of_date_str.
+    - BEAR_CALL_SPREAD: SHADOW_LOSS if any close >= short_strike during window, else SHADOW_WIN.
+    - BULL_PUT_SPREAD: SHADOW_LOSS if any close <= short_strike during window, else SHADOW_WIN.
+    """
+    if record.status.upper() != "OPEN":
+        return record
+    if as_of_date_str < record.target_expiry:
+        return record
+    if window_df is None or window_df.empty:
+        return record
+
+    df = window_df.copy()
+    if "DateStr" in df.columns:
+        df = df[(df["DateStr"] > record.scan_date) & (df["DateStr"] <= record.target_expiry)]
+    if df.empty:
+        return record
+
+    is_call = record.strategy.upper() == "BEAR_CALL_SPREAD"
+    if is_call:
+        extreme_px = float(df["Close"].max())
+        breached = extreme_px >= record.short_strike
+    else:
+        extreme_px = float(df["Close"].min())
+        breached = extreme_px <= record.short_strike
+
+    final_close = float(df["Close"].iloc[-1])
+    record.status = "CLOSED"
+    record.evaluated_date = as_of_date_str
+    record.extreme_underlying_px = f"{extreme_px:.2f}"
+    record.final_close_px = f"{final_close:.2f}"
+    record.shadow_outcome = "SHADOW_LOSS" if breached else "SHADOW_WIN"
+    return record
 
 
 def diagnose_daily_dataframe(

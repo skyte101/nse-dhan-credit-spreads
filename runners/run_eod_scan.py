@@ -13,6 +13,7 @@ from core.telemetry import (
     REJECTION_EMA_TREND,
     REJECTION_SWING_PIVOT,
     TelemetryRunRecord,
+    build_shadow_record_from_setup,
     diagnose_daily_dataframe,
 )
 
@@ -120,8 +121,12 @@ def run_eod_scan(
     # Sort Tier C (Macro Extreme) first, then highest estimated yield %
     shortlisted.sort(key=lambda c: (0 if c.setup_tier == "TIER_C_MACRO_EXTREME" else 1, -c.est_yield_pct))
 
-    # 4. Write review queue CSV, record completed scan date, append funnel telemetry & notify via ntfy.sh
+    # 4. Write review queue CSV, append shadow outcomes, record scan date, append telemetry & notify
     storage.write_review_queue(shortlisted)
+    if shortlisted:
+        shadow_records = [build_shadow_record_from_setup(c) for c in shortlisted]
+        storage.append_shadow_outcomes(shadow_records)
+
     state_file.parent.mkdir(parents=True, exist_ok=True)
     state_file.write_text(today_str, encoding="utf-8")
 

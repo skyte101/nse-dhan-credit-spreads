@@ -11,7 +11,7 @@ from core.risk_sizer import (
     check_portfolio_eligibility,
     validate_and_size_spread,
 )
-from core.telemetry import TelemetryRunRecord
+from core.telemetry import TelemetryRunRecord, build_shadow_id
 
 
 def run_morning_execute(
@@ -48,7 +48,28 @@ def run_morning_execute(
         notifier.send(title="Morning Execution Skipped (Late Cron)", message=msg, priority=4, tags="warning")
         return []
 
-    # 2. Load & sanitize approved TRADE rows from daily_review_queue.csv
+    # 2. Capture all queue rows (PENDING, AVOID, TRADE) for shadow outcome syncing, then read approved TRADE rows
+    all_queue_rows = storage.read_all_queue_rows()
+    shadow_updates: dict[str, dict[str, str]] = {}
+    for q_row in all_queue_rows:
+        try:
+            s_strike = float(q_row.get("Short_Strike", "0"))
+        except ValueError:
+            continue
+        sid = build_shadow_id(
+            scan_date=q_row.get("Scan_Date", ""),
+            symbol=q_row.get("Symbol", ""),
+            strategy=q_row.get("Strategy", ""),
+            short_strike=s_strike,
+        )
+        act = q_row.get("Action", "PENDING").upper()
+        if act == "AVOID":
+            shadow_updates[sid] = {"operator_action": "AVOID", "morning_gate_result": "HUMAN_AVOID"}
+        elif act == "PENDING":
+            shadow_updates[sid] = {"operator_action": "EXPIRED_PENDING", "morning_gate_result": "UNREVIEWED_PENDING"}
+        elif act == "TRADE":
+            shadow_updates[sid] = {"operator_action": "TRADE", "morning_gate_result": "APPROVED_PENDING_GATE"}
+
     approved_rows, parse_warnings = storage.read_approved_queue_rows()
     for w in parse_warnings:
         print(f"[CSV WARNING] {w}")
@@ -62,6 +83,7 @@ def run_morning_execute(
                 priority=4,
                 tags="warning",
             )
+        storage.update_shadow_morning_decisions(shadow_updates)
         storage.clear_review_queue()
         storage.append_telemetry_run(
             TelemetryRunRecord(
@@ -96,6 +118,7 @@ def run_morning_execute(
     drop_risk_gt_55k = 0
 
     for row in approved_rows:
+        scan_date = row.get("Scan_Date", "").strip()
         sym = row["Symbol"].strip().upper()
         sector = (row.get("Sector") or "UNCLASSIFIED").strip().upper()
         strategy = row["Strategy"].strip().upper()
@@ -103,6 +126,7 @@ def run_morning_execute(
         conviction = row.get("Conviction_1_to_5", "").strip()
         target_short = float(row["Short_Strike"])
         target_hedge = float(row["Hedge_Strike"])
+        sid = build_shadow_id(scan_date, sym, strategy, target_short)
 
         # Portfolio & sector concentration gate
         eligible, elig_msg = check_portfolio_eligibility(sym, sector, open_symbols, sector_counts)
@@ -111,6 +135,9 @@ def run_morning_execute(
             skipped_reasons.append(elig_msg)
             if "sector" in elig_msg.lower():
                 drop_sector_cap += 1
+                shadow_updates[sid] = {"operator_action": "TRADE", "morning_gate_result": "SKIP_SECTOR_CAP"}
+            else:
+                shadow_updates[sid] = {"operator_action": "TRADE", "morning_gate_result": "SKIP_PORTFOLIO_CAP"}
             continue
 
         try:
@@ -122,6 +149,7 @@ def run_morning_execute(
             err_msg = f"{sym}: Broker chain/expiry fetch failed ({exc})"
             print(f"[SKIP BROKER] {err_msg}")
             skipped_reasons.append(err_msg)
+            shadow_updates[sid] = {"operator_action": "TRADE", "morning_gate_result": "SKIP_BROKER_ERROR"}
             continue
 
         # Stage 2 live option-chain liquidity, yield >= 8.0%, and 1-lot <= ₹55k risk gate
@@ -145,10 +173,20 @@ def run_morning_execute(
             lower_msg = plan_msg.lower()
             if "oi" in lower_msg:
                 drop_oi_lt_500 += 1
+                gate_tag = "SKIP_OI_LT_500"
             elif "spread" in lower_msg or "bid-ask" in lower_msg or "bid/ask" in lower_msg:
                 drop_spread_gt_12pct += 1
+                gate_tag = "SKIP_SPREAD_GT_12PCT"
             elif "risk" in lower_msg or "55,000" in lower_msg or "55000" in lower_msg:
                 drop_risk_gt_55k += 1
+                gate_tag = "SKIP_RISK_GT_55K"
+            else:
+                gate_tag = "SKIP_YIELD_OR_CHAIN"
+            shadow_updates[sid] = {
+                "operator_action": "TRADE",
+                "morning_gate_result": gate_tag,
+                "target_expiry": expiry,
+            }
             continue
 
         # Idempotency check before firing any live order
@@ -156,6 +194,11 @@ def run_morning_execute(
             dup_msg = f"{sym}: Duplicate order blocked by idempotency ledger ({plan.idempotency_key})."
             print(f"[SKIP DUPLICATE] {dup_msg}")
             skipped_reasons.append(dup_msg)
+            shadow_updates[sid] = {
+                "operator_action": "TRADE",
+                "morning_gate_result": "SKIP_DUPLICATE",
+                "target_expiry": expiry,
+            }
             continue
 
         # 5. Place hedge-first spread orders & audit fills 15s later
@@ -183,6 +226,11 @@ def run_morning_execute(
         recorded_keys.add(plan.idempotency_key)
 
         if orphan:
+            shadow_updates[sid] = {
+                "operator_action": "TRADE",
+                "morning_gate_result": "ORPHAN_WARNING",
+                "target_expiry": expiry,
+            }
             notifier.send(
                 title=f"URGENT ORPHAN FILL: {plan.symbol}",
                 message=(
@@ -216,6 +264,11 @@ def run_morning_execute(
             journal_records.append(fill_rec)
             open_symbols.append(plan.symbol)
             sector_counts[plan.sector] = sector_counts.get(plan.sector, 0) + 1
+            shadow_updates[sid] = {
+                "operator_action": "TRADE",
+                "morning_gate_result": "EXECUTED",
+                "target_expiry": expiry,
+            }
 
             summary = (
                 f"• {plan.symbol} ({plan.strategy[:9]} | {plan.expiry}): "
@@ -226,10 +279,16 @@ def run_morning_execute(
             executed_summaries.append(summary)
             print(f"[FILLED] {summary}")
         else:
+            shadow_updates[sid] = {
+                "operator_action": "TRADE",
+                "morning_gate_result": "ORDER_NOT_FILLED",
+                "target_expiry": expiry,
+            }
             skipped_reasons.append(f"{plan.symbol}: Orders not fully traded (Hedge={h_status}, Short={s_status}).")
 
-    # 6. Persist updated journal, clear review queue & log morning funnel telemetry
+    # 6. Persist updated journal, sync shadow decisions, clear review queue & log morning funnel telemetry
     storage.save_journal_records(journal_records)
+    storage.update_shadow_morning_decisions(shadow_updates)
     storage.clear_review_queue()
     storage.append_telemetry_run(
         TelemetryRunRecord(

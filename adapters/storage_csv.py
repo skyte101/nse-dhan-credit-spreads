@@ -4,9 +4,10 @@ from dataclasses import asdict
 from typing import Dict, List, Tuple
 from config import JOURNAL_CSV, ORDER_LEDGER_CSV, REVIEW_QUEUE_CSV
 from core.models import CandidateSetup, FillRecord
-from core.telemetry import TelemetryRunRecord
+from core.telemetry import ShadowOutcomeRecord, TelemetryRunRecord
 
 TELEMETRY_CSV = "data/telemetry_runs.csv"
+SHADOW_OUTCOMES_CSV = "data/shadow_outcomes.csv"
 
 QUEUE_COLUMNS = [
     "Scan_Date", "Symbol", "Sector", "Strategy", "Setup_Tier", "Rejection",
@@ -36,11 +37,18 @@ TELEMETRY_COLUMNS = [
     "drop_risk_gt_55k", "orders_executed",
 ]
 
+SHADOW_OUTCOME_COLUMNS = [
+    "shadow_id", "scan_date", "symbol", "sector", "strategy", "setup_tier",
+    "spot_close", "short_strike", "hedge_strike", "est_net_credit", "est_yield_pct",
+    "target_expiry", "operator_action", "morning_gate_result", "status",
+    "evaluated_date", "extreme_underlying_px", "final_close_px", "shadow_outcome",
+]
+
 ALLOWED_ACTIONS = {"PENDING", "TRADE", "AVOID"}
 
 
 class CsvStorageAdapter:
-    """Sanitizing CSV repository for review queue, idempotency order ledger, trade journal, and telemetry."""
+    """Sanitizing CSV repository for review queue, order ledger, trade journal, telemetry, and shadow tracker."""
 
     def __init__(
         self,
@@ -48,11 +56,13 @@ class CsvStorageAdapter:
         ledger_path: str = ORDER_LEDGER_CSV,
         journal_path: str = JOURNAL_CSV,
         telemetry_path: str = TELEMETRY_CSV,
+        shadow_path: str = SHADOW_OUTCOMES_CSV,
     ):
         self.queue_path = queue_path
         self.ledger_path = ledger_path
         self.journal_path = journal_path
         self.telemetry_path = telemetry_path
+        self.shadow_path = shadow_path
 
     def ensure_files_exist(self) -> None:
         for path, cols in [
@@ -60,6 +70,7 @@ class CsvStorageAdapter:
             (self.ledger_path, LEDGER_COLUMNS),
             (self.journal_path, JOURNAL_COLUMNS),
             (self.telemetry_path, TELEMETRY_COLUMNS),
+            (self.shadow_path, SHADOW_OUTCOME_COLUMNS),
         ]:
             parent = os.path.dirname(path)
             if parent:
@@ -97,6 +108,24 @@ class CsvStorageAdapter:
 
     def clear_review_queue(self) -> None:
         self.write_review_queue([])
+
+    def read_all_queue_rows(self) -> List[Dict[str, str]]:
+        """Reads all valid rows (PENDING, TRADE, AVOID) from daily_review_queue.csv for shadow syncing."""
+        self.ensure_files_exist()
+        rows: List[Dict[str, str]] = []
+        with open(self.queue_path, "r", newline="", encoding="utf-8") as f:
+            for raw_row in csv.DictReader(f):
+                if not raw_row or all((v is None or str(v).strip() == "") for v in raw_row.values()):
+                    continue
+                if None in raw_row and raw_row[None]:
+                    continue
+                row = {str(k).strip(): (str(v).strip() if v is not None else "") for k, v in raw_row.items() if k is not None}
+                sym = row.get("Symbol", "").upper()
+                if sym:
+                    row["Symbol"] = sym
+                    row["Action"] = row.get("Action", "PENDING").upper()
+                    rows.append(row)
+        return rows
 
     def read_approved_queue_rows(self) -> Tuple[List[Dict[str, str]], List[str]]:
         """
@@ -243,3 +272,81 @@ class CsvStorageAdapter:
         with open(self.telemetry_path, "a", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=TELEMETRY_COLUMNS)
             writer.writerow({col: row.get(col, "") for col in TELEMETRY_COLUMNS})
+
+    # --- 5. COUNTERFACTUAL SHADOW OUTCOME OPERATIONS ---
+
+    def load_shadow_outcomes(self) -> List[ShadowOutcomeRecord]:
+        self.ensure_files_exist()
+        records: List[ShadowOutcomeRecord] = []
+        with open(self.shadow_path, "r", newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                if not row or not (row.get("shadow_id") or "").strip():
+                    continue
+                records.append(
+                    ShadowOutcomeRecord(
+                        shadow_id=row["shadow_id"].strip(),
+                        scan_date=row["scan_date"].strip(),
+                        symbol=row["symbol"].strip().upper(),
+                        sector=row["sector"].strip().upper(),
+                        strategy=row["strategy"].strip().upper(),
+                        setup_tier=row["setup_tier"].strip(),
+                        spot_close=float(row["spot_close"]),
+                        short_strike=float(row["short_strike"]),
+                        hedge_strike=float(row["hedge_strike"]),
+                        est_net_credit=float(row["est_net_credit"]),
+                        est_yield_pct=float(row["est_yield_pct"]),
+                        target_expiry=row["target_expiry"].strip(),
+                        operator_action=row.get("operator_action", "PENDING").strip().upper(),
+                        morning_gate_result=row.get("morning_gate_result", "PENDING_MORNING").strip(),
+                        status=row.get("status", "OPEN").strip().upper(),
+                        evaluated_date=row.get("evaluated_date", "").strip(),
+                        extreme_underlying_px=row.get("extreme_underlying_px", "").strip(),
+                        final_close_px=row.get("final_close_px", "").strip(),
+                        shadow_outcome=row.get("shadow_outcome", "OPEN").strip().upper(),
+                    )
+                )
+        return records
+
+    def save_shadow_outcomes(self, records: List[ShadowOutcomeRecord]) -> None:
+        self.ensure_files_exist()
+        with open(self.shadow_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=SHADOW_OUTCOME_COLUMNS)
+            writer.writeheader()
+            for rec in records:
+                d = asdict(rec)
+                writer.writerow({col: d.get(col, "") for col in SHADOW_OUTCOME_COLUMNS})
+
+    def append_shadow_outcomes(self, new_records: List[ShadowOutcomeRecord]) -> int:
+        """Appends deduplicated shadow records (keyed by shadow_id). Returns count added."""
+        if not new_records:
+            return 0
+        existing = self.load_shadow_outcomes()
+        existing_ids = {r.shadow_id for r in existing}
+        added = 0
+        for rec in new_records:
+            if rec.shadow_id not in existing_ids:
+                existing.append(rec)
+                existing_ids.add(rec.shadow_id)
+                added += 1
+        if added > 0:
+            self.save_shadow_outcomes(existing)
+        return added
+
+    def update_shadow_morning_decisions(self, updates_by_id: Dict[str, Dict[str, str]]) -> None:
+        """Updates operator_action, morning_gate_result, and optional target_expiry for matching shadow_ids."""
+        if not updates_by_id:
+            return
+        records = self.load_shadow_outcomes()
+        changed = False
+        for rec in records:
+            upd = updates_by_id.get(rec.shadow_id)
+            if upd:
+                if "operator_action" in upd and upd["operator_action"]:
+                    rec.operator_action = upd["operator_action"]
+                if "morning_gate_result" in upd and upd["morning_gate_result"]:
+                    rec.morning_gate_result = upd["morning_gate_result"]
+                if "target_expiry" in upd and upd["target_expiry"]:
+                    rec.target_expiry = upd["target_expiry"]
+                changed = True
+        if changed:
+            self.save_shadow_outcomes(records)
