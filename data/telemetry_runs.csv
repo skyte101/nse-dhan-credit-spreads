@@ -1,0 +1,2 @@
+run_date_ist,workflow_name,trigger_delay_sec,runtime_sec,universe_total,universe_fetched_pct,drop_ema_trend,drop_swing_pivot,drop_breach_filter,drop_earnings_10d,drop_sector_cap,candidates_output,morning_approved_count,drop_oi_lt_500,drop_spread_gt_12pct,drop_risk_gt_55k,orders_executed
+2026-12-30,eod_scan,47,22.64,242,91.74,203,1,0,0,0,0,0,0,0,0,0
