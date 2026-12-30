@@ -1,4 +1,5 @@
 import datetime
+import time
 import pytz
 from adapters.broker_dhan import DhanBrokerAdapter
 from adapters.notifier_ntfy import NtfyNotifier
@@ -10,6 +11,7 @@ from core.risk_sizer import (
     check_portfolio_eligibility,
     validate_and_size_spread,
 )
+from core.telemetry import TelemetryRunRecord
 
 
 def run_morning_execute(
@@ -19,6 +21,7 @@ def run_morning_execute(
     now_ist: datetime.datetime | None = None,
     enforce_cutoff: bool = True,
 ) -> list[str]:
+    start_monotonic = time.monotonic()
     broker = broker or DhanBrokerAdapter(dry_run=DRY_RUN)
     storage = storage or CsvStorageAdapter()
     notifier = notifier or NtfyNotifier()
@@ -27,6 +30,9 @@ def run_morning_execute(
     now_ist = now_ist or datetime.datetime.now(ist)
     today_dt = now_ist.date()
     today_str = today_dt.strftime("%Y-%m-%d")
+    scheduled_ist = now_ist.replace(hour=9, minute=25, second=0, microsecond=0)
+    trigger_delay_sec = max(0, int((now_ist - scheduled_ist).total_seconds()))
+
     print(f"=== Morning Execution Started ({now_ist.strftime('%Y-%m-%d %H:%M IST')} | DRY_RUN={broker.dry_run}) ===")
 
     # 1. Cron drift guard: refuse new entries after 10:45 AM IST
@@ -57,6 +63,16 @@ def run_morning_execute(
                 tags="warning",
             )
         storage.clear_review_queue()
+        storage.append_telemetry_run(
+            TelemetryRunRecord(
+                run_date_ist=today_str,
+                workflow_name="morning_execute",
+                trigger_delay_sec=trigger_delay_sec,
+                runtime_sec=round(time.monotonic() - start_monotonic, 2),
+                morning_approved_count=0,
+                orders_executed=0,
+            )
+        )
         return []
 
     # 3. Load current journal positions (for max 5 slots / max 2 sector caps) & idempotency ledger
@@ -74,6 +90,10 @@ def run_morning_execute(
 
     executed_summaries: list[str] = []
     skipped_reasons: list[str] = list(parse_warnings)
+    drop_sector_cap = 0
+    drop_oi_lt_500 = 0
+    drop_spread_gt_12pct = 0
+    drop_risk_gt_55k = 0
 
     for row in approved_rows:
         sym = row["Symbol"].strip().upper()
@@ -89,6 +109,8 @@ def run_morning_execute(
         if not eligible:
             print(f"[SKIP PORTFOLIO] {elig_msg}")
             skipped_reasons.append(elig_msg)
+            if "sector" in elig_msg.lower():
+                drop_sector_cap += 1
             continue
 
         try:
@@ -120,6 +142,13 @@ def run_morning_execute(
         if plan is None:
             print(f"[SKIP GATE] {plan_msg}")
             skipped_reasons.append(plan_msg)
+            lower_msg = plan_msg.lower()
+            if "oi" in lower_msg:
+                drop_oi_lt_500 += 1
+            elif "spread" in lower_msg or "bid-ask" in lower_msg or "bid/ask" in lower_msg:
+                drop_spread_gt_12pct += 1
+            elif "risk" in lower_msg or "55,000" in lower_msg or "55000" in lower_msg:
+                drop_risk_gt_55k += 1
             continue
 
         # Idempotency check before firing any live order
@@ -199,9 +228,23 @@ def run_morning_execute(
         else:
             skipped_reasons.append(f"{plan.symbol}: Orders not fully traded (Hedge={h_status}, Short={s_status}).")
 
-    # 6. Persist updated journal & clear review queue
+    # 6. Persist updated journal, clear review queue & log morning funnel telemetry
     storage.save_journal_records(journal_records)
     storage.clear_review_queue()
+    storage.append_telemetry_run(
+        TelemetryRunRecord(
+            run_date_ist=today_str,
+            workflow_name="morning_execute",
+            trigger_delay_sec=trigger_delay_sec,
+            runtime_sec=round(time.monotonic() - start_monotonic, 2),
+            drop_sector_cap=drop_sector_cap,
+            morning_approved_count=len(approved_rows),
+            drop_oi_lt_500=drop_oi_lt_500,
+            drop_spread_gt_12pct=drop_spread_gt_12pct,
+            drop_risk_gt_55k=drop_risk_gt_55k,
+            orders_executed=len(executed_summaries),
+        )
+    )
 
     # 7. Send consolidated morning execution report via ntfy.sh
     mode_tag = "[DRY RUN] " if broker.dry_run else ""

@@ -4,6 +4,9 @@ from dataclasses import asdict
 from typing import Dict, List, Tuple
 from config import JOURNAL_CSV, ORDER_LEDGER_CSV, REVIEW_QUEUE_CSV
 from core.models import CandidateSetup, FillRecord
+from core.telemetry import TelemetryRunRecord
+
+TELEMETRY_CSV = "data/telemetry_runs.csv"
 
 QUEUE_COLUMNS = [
     "Scan_Date", "Symbol", "Sector", "Strategy", "Setup_Tier", "Rejection",
@@ -25,27 +28,38 @@ JOURNAL_COLUMNS = [
     "Status", "Exit_Date", "Exit_Debit", "Net_PnL_INR", "Exit_Reason",
 ]
 
+TELEMETRY_COLUMNS = [
+    "run_date_ist", "workflow_name", "trigger_delay_sec", "runtime_sec",
+    "universe_total", "universe_fetched_pct", "drop_ema_trend", "drop_swing_pivot",
+    "drop_breach_filter", "drop_earnings_10d", "drop_sector_cap", "candidates_output",
+    "morning_approved_count", "drop_oi_lt_500", "drop_spread_gt_12pct",
+    "drop_risk_gt_55k", "orders_executed",
+]
+
 ALLOWED_ACTIONS = {"PENDING", "TRADE", "AVOID"}
 
 
 class CsvStorageAdapter:
-    """Sanitizing CSV repository for review queue, idempotency order ledger, and trade journal."""
+    """Sanitizing CSV repository for review queue, idempotency order ledger, trade journal, and telemetry."""
 
     def __init__(
         self,
         queue_path: str = REVIEW_QUEUE_CSV,
         ledger_path: str = ORDER_LEDGER_CSV,
         journal_path: str = JOURNAL_CSV,
+        telemetry_path: str = TELEMETRY_CSV,
     ):
         self.queue_path = queue_path
         self.ledger_path = ledger_path
         self.journal_path = journal_path
+        self.telemetry_path = telemetry_path
 
     def ensure_files_exist(self) -> None:
         for path, cols in [
             (self.queue_path, QUEUE_COLUMNS),
             (self.ledger_path, LEDGER_COLUMNS),
             (self.journal_path, JOURNAL_COLUMNS),
+            (self.telemetry_path, TELEMETRY_COLUMNS),
         ]:
             parent = os.path.dirname(path)
             if parent:
@@ -99,7 +113,6 @@ class CsvStorageAdapter:
                 if not raw_row or all((v is None or str(v).strip() == "") for v in raw_row.values()):
                     continue
 
-                # Extra trailing commas on mobile put overflow into None key
                 if None in raw_row and raw_row[None]:
                     warnings.append(f"Row {line_num}: Extra comma detected; skipping malformed row.")
                     continue
@@ -221,3 +234,12 @@ class CsvStorageAdapter:
                     "Net_PnL_INR": d["net_pnl_inr"],
                     "Exit_Reason": d["exit_reason"],
                 })
+
+    # --- 4. APPEND-ONLY TELEMETRY LOG OPERATIONS ---
+
+    def append_telemetry_run(self, record: TelemetryRunRecord) -> None:
+        self.ensure_files_exist()
+        row = asdict(record)
+        with open(self.telemetry_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=TELEMETRY_COLUMNS)
+            writer.writerow({col: row.get(col, "") for col in TELEMETRY_COLUMNS})

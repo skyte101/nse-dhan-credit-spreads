@@ -1,12 +1,20 @@
 import datetime
 from pathlib import Path
+import time
 import pytz
 from adapters.market_data_yf import MarketDataAdapter
 from adapters.notifier_ntfy import NtfyNotifier
 from adapters.storage_csv import CsvStorageAdapter
 from config import get_github_repo_review_url
 from core.models import CandidateSetup
-from core.strategy_scanner import evaluate_daily_dataframe
+from core.telemetry import (
+    REJECTION_BREACH_FILTER,
+    REJECTION_EARNINGS_10D,
+    REJECTION_EMA_TREND,
+    REJECTION_SWING_PIVOT,
+    TelemetryRunRecord,
+    diagnose_daily_dataframe,
+)
 
 
 def run_eod_scan(
@@ -16,6 +24,7 @@ def run_eod_scan(
     now_ist: datetime.datetime | None = None,
     state_path: Path | str = Path("data/eod_last_run.txt"),
 ) -> list[CandidateSetup]:
+    start_monotonic = time.monotonic()
     market = market or MarketDataAdapter()
     storage = storage or CsvStorageAdapter()
     notifier = notifier or NtfyNotifier()
@@ -64,15 +73,19 @@ def run_eod_scan(
         )
         raise
 
-    # 3. Run pure domain scanner across every symbol
+    # 3. Run pure domain scanner + funnel telemetry classification across every symbol
     shortlisted: list[CandidateSetup] = []
+    drop_ema_trend = 0
+    drop_swing_pivot = 0
+    drop_breach_filter = 0
+    drop_earnings_10d = 0
+
     for sym in symbols:
         df = candles_map.get(sym)
         if df is None:
             continue
 
-        # Fast initial technical + liquidity check before making per-ticker info/earnings calls
-        prelim = evaluate_daily_dataframe(
+        prelim, reject_reason = diagnose_daily_dataframe(
             symbol=sym,
             sector="PENDING",
             df=df,
@@ -80,15 +93,21 @@ def run_eod_scan(
             has_upcoming_earnings=False,
         )
         if prelim is None:
+            if reject_reason == REJECTION_EMA_TREND:
+                drop_ema_trend += 1
+            elif reject_reason == REJECTION_SWING_PIVOT:
+                drop_swing_pivot += 1
+            elif reject_reason == REJECTION_BREACH_FILTER:
+                drop_breach_filter += 1
             continue
 
-        # Resolve sector & earnings only for candidates that passed all technical/liquidity gates
         if market.has_earnings_within_days(sym, days=10):
             print(f"[SKIP EARNINGS] {sym}: Upcoming earnings within 10 days.")
+            drop_earnings_10d += 1
             continue
 
         sector = market.resolve_sector(sym)
-        final_setup = evaluate_daily_dataframe(
+        final_setup, _ = diagnose_daily_dataframe(
             symbol=sym,
             sector=sector,
             df=df,
@@ -101,10 +120,31 @@ def run_eod_scan(
     # Sort Tier C (Macro Extreme) first, then highest estimated yield %
     shortlisted.sort(key=lambda c: (0 if c.setup_tier == "TIER_C_MACRO_EXTREME" else 1, -c.est_yield_pct))
 
-    # 4. Write review queue CSV, record completed scan date & notify via ntfy.sh
+    # 4. Write review queue CSV, record completed scan date, append funnel telemetry & notify via ntfy.sh
     storage.write_review_queue(shortlisted)
     state_file.parent.mkdir(parents=True, exist_ok=True)
     state_file.write_text(today_str, encoding="utf-8")
+
+    scheduled_ist = current_ist.replace(hour=15, minute=50, second=0, microsecond=0)
+    trigger_delay_sec = max(0, int((current_ist - scheduled_ist).total_seconds()))
+    runtime_sec = round(time.monotonic() - start_monotonic, 2)
+
+    storage.append_telemetry_run(
+        TelemetryRunRecord(
+            run_date_ist=today_str,
+            workflow_name="eod_scan",
+            trigger_delay_sec=trigger_delay_sec,
+            runtime_sec=runtime_sec,
+            universe_total=len(symbols),
+            universe_fetched_pct=float(health_pct),
+            drop_ema_trend=drop_ema_trend,
+            drop_swing_pivot=drop_swing_pivot,
+            drop_breach_filter=drop_breach_filter,
+            drop_earnings_10d=drop_earnings_10d,
+            drop_sector_cap=0,
+            candidates_output=len(shortlisted),
+        )
+    )
 
     review_url = get_github_repo_review_url()
 
