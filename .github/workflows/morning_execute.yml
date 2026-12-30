@@ -39,7 +39,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/daily_review_queue.csv data/order_ledger.csv data/trading_journal_credit_spreads.csv
+          git add data/daily_review_queue.csv data/order_ledger.csv data/trading_journal_credit_spreads.csv data/telemetry_runs.csv
           if ! git diff --cached --quiet; then
             git commit -m "chore(morning): update queue, order ledger, and journal [skip ci]"
             git push
