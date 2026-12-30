@@ -121,6 +121,34 @@ class MarketDataAdapter:
 
         return candles_by_symbol, health_pct
 
+    def fetch_symbol_daily_history(self, symbol: str, period: str = "6mo") -> pd.DataFrame:
+        """
+        Fetches daily OHLCV candles for a single NSE symbol without triggering the universe-wide
+        dead-man switch (used by weekly shadow outcome grading). Returns empty DataFrame on failure.
+        """
+        sym = symbol.strip().upper()
+        try:
+            raw = yf.download(
+                tickers=f"{sym}.NS",
+                period=period,
+                interval="1d",
+                progress=False,
+                auto_adjust=False,
+            )
+            if raw is None or raw.empty:
+                return pd.DataFrame()
+            if isinstance(raw.columns, pd.MultiIndex):
+                raw.columns = raw.columns.get_level_values(0)
+            sub = raw.dropna(subset=["Open", "High", "Low", "Close"]).reset_index()
+            if sub.empty:
+                return pd.DataFrame()
+            date_col = sub.columns[0]
+            sub["DateStr"] = pd.to_datetime(sub[date_col]).dt.strftime("%Y-%m-%d")
+            return sub[["DateStr", "Open", "High", "Low", "Close"]]
+        except Exception as exc:
+            print(f"[SHADOW HISTORY WARNING] Could not fetch {sym}.NS ({exc}).")
+            return pd.DataFrame()
+
     def resolve_sector(self, symbol: str) -> str:
         """Resolves sector via fast dictionary override first, then lazy yfinance lookup."""
         sym = symbol.strip().upper()

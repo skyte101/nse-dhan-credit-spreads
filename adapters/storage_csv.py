@@ -273,6 +273,36 @@ class CsvStorageAdapter:
             writer = csv.DictWriter(f, fieldnames=TELEMETRY_COLUMNS)
             writer.writerow({col: row.get(col, "") for col in TELEMETRY_COLUMNS})
 
+    def load_telemetry_runs(self) -> List[TelemetryRunRecord]:
+        self.ensure_files_exist()
+        records: List[TelemetryRunRecord] = []
+        with open(self.telemetry_path, "r", newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                if not row or not (row.get("run_date_ist") or "").strip():
+                    continue
+                records.append(
+                    TelemetryRunRecord(
+                        run_date_ist=row["run_date_ist"].strip(),
+                        workflow_name=row["workflow_name"].strip(),
+                        trigger_delay_sec=int(float(row.get("trigger_delay_sec") or 0)),
+                        runtime_sec=float(row.get("runtime_sec") or 0.0),
+                        universe_total=int(float(row.get("universe_total") or 0)),
+                        universe_fetched_pct=float(row.get("universe_fetched_pct") or 0.0),
+                        drop_ema_trend=int(float(row.get("drop_ema_trend") or 0)),
+                        drop_swing_pivot=int(float(row.get("drop_swing_pivot") or 0)),
+                        drop_breach_filter=int(float(row.get("drop_breach_filter") or 0)),
+                        drop_earnings_10d=int(float(row.get("drop_earnings_10d") or 0)),
+                        drop_sector_cap=int(float(row.get("drop_sector_cap") or 0)),
+                        candidates_output=int(float(row.get("candidates_output") or 0)),
+                        morning_approved_count=int(float(row.get("morning_approved_count") or 0)),
+                        drop_oi_lt_500=int(float(row.get("drop_oi_lt_500") or 0)),
+                        drop_spread_gt_12pct=int(float(row.get("drop_spread_gt_12pct") or 0)),
+                        drop_risk_gt_55k=int(float(row.get("drop_risk_gt_55k") or 0)),
+                        orders_executed=int(float(row.get("orders_executed") or 0)),
+                    )
+                )
+        return records
+
     # --- 5. COUNTERFACTUAL SHADOW OUTCOME OPERATIONS ---
 
     def load_shadow_outcomes(self) -> List[ShadowOutcomeRecord]:

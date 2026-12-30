@@ -1,7 +1,7 @@
 import calendar
 from dataclasses import dataclass
 import datetime
-from typing import Optional
+from typing import List, Optional
 import numpy as np
 import pandas as pd
 from config import (
@@ -10,7 +10,7 @@ from config import (
     MIN_SPOT_PRICE_INR,
     MIN_VIX_FOR_BULL_PUT,
 )
-from core.models import CandidateSetup
+from core.models import CandidateSetup, FillRecord
 from core.strategy_scanner import bs_option_price, evaluate_daily_dataframe
 
 REJECTION_LIQUIDITY = "DROP_LIQUIDITY"
@@ -63,6 +63,36 @@ class ShadowOutcomeRecord:
     extreme_underlying_px: str = ""
     final_close_px: str = ""
     shadow_outcome: str = "OPEN"
+
+
+@dataclass
+class WeeklyAuditSummary:
+    report_date_ist: str
+    window_start_ist: str
+    weekly_eod_runs: int
+    weekly_morning_runs: int
+    avg_trigger_delay_sec: float
+    max_trigger_delay_sec: int
+    avg_universe_health_pct: float
+    weekly_candidates_output: int
+    weekly_morning_approved: int
+    weekly_orders_executed: int
+    top_bottleneck_name: str
+    top_bottleneck_count: int
+    shadow_total_logged: int
+    shadow_open_count: int
+    shadow_closed_count: int
+    raw_shadow_win_rate_pct: Optional[float]
+    human_trade_shadow_win_rate_pct: Optional[float]
+    human_avoid_shadow_win_rate_pct: Optional[float]
+    chain_rejected_shadow_win_rate_pct: Optional[float]
+    journal_open_count: int
+    journal_closed_count: int
+    journal_realized_win_rate_pct: Optional[float]
+    journal_cumulative_pnl_inr: float
+    graduation_trades_logged: int
+    graduation_trades_target: int
+    graduation_sla_ok: bool
 
 
 def build_shadow_id(scan_date: str, symbol: str, strategy: str, short_strike: float) -> str:
@@ -146,6 +176,161 @@ def grade_shadow_outcome(
     record.final_close_px = f"{final_close:.2f}"
     record.shadow_outcome = "SHADOW_LOSS" if breached else "SHADOW_WIN"
     return record
+
+
+def _safe_win_rate(records: List[ShadowOutcomeRecord]) -> Optional[float]:
+    closed = [r for r in records if r.status.upper() == "CLOSED" and r.shadow_outcome in ("SHADOW_WIN", "SHADOW_LOSS")]
+    if not closed:
+        return None
+    wins = sum(1 for r in closed if r.shadow_outcome == "SHADOW_WIN")
+    return round((wins / len(closed)) * 100.0, 1)
+
+
+def compute_weekly_audit_summary(
+    telemetry_runs: List[TelemetryRunRecord],
+    shadow_records: List[ShadowOutcomeRecord],
+    journal_records: List[FillRecord],
+    as_of_date_str: str,
+    lookback_days: int = 7,
+) -> WeeklyAuditSummary:
+    as_of_dt = datetime.date.fromisoformat(as_of_date_str)
+    start_dt = as_of_dt - datetime.timedelta(days=lookback_days)
+    start_str = start_dt.isoformat()
+
+    recent_runs = [r for r in telemetry_runs if start_str <= r.run_date_ist <= as_of_date_str]
+    eod_runs = [r for r in recent_runs if r.workflow_name == "eod_scan"]
+    morning_runs = [r for r in recent_runs if r.workflow_name == "morning_execute"]
+
+    if recent_runs:
+        avg_delay = round(sum(r.trigger_delay_sec for r in recent_runs) / len(recent_runs), 1)
+        max_delay = max(r.trigger_delay_sec for r in recent_runs)
+    else:
+        avg_delay = 0.0
+        max_delay = 0
+
+    avg_health = (
+        round(sum(r.universe_fetched_pct for r in eod_runs) / len(eod_runs), 1)
+        if eod_runs
+        else 100.0
+    )
+
+    bottleneck_totals = {
+        "DROP_EMA_TREND": sum(r.drop_ema_trend for r in recent_runs),
+        "DROP_SWING_PIVOT": sum(r.drop_swing_pivot for r in recent_runs),
+        "DROP_BREACH_FILTER": sum(r.drop_breach_filter for r in recent_runs),
+        "DROP_EARNINGS_10D": sum(r.drop_earnings_10d for r in recent_runs),
+        "DROP_SECTOR_CAP": sum(r.drop_sector_cap for r in recent_runs),
+        "DROP_OI_LT_500": sum(r.drop_oi_lt_500 for r in recent_runs),
+        "DROP_SPREAD_GT_12PCT": sum(r.drop_spread_gt_12pct for r in recent_runs),
+        "DROP_RISK_GT_55K": sum(r.drop_risk_gt_55k for r in recent_runs),
+    }
+    top_b_name, top_b_count = max(bottleneck_totals.items(), key=lambda kv: kv[1])
+    if top_b_count == 0:
+        top_b_name = "NONE"
+
+    closed_shadows = [r for r in shadow_records if r.status.upper() == "CLOSED"]
+    open_shadows = [r for r in shadow_records if r.status.upper() == "OPEN"]
+
+    human_trade_shadows = [r for r in closed_shadows if r.operator_action == "TRADE"]
+    human_avoid_shadows = [r for r in closed_shadows if r.operator_action == "AVOID"]
+    chain_rejected_shadows = [
+        r for r in closed_shadows
+        if r.operator_action == "TRADE" and r.morning_gate_result.startswith("SKIP_")
+    ]
+
+    open_journal = [j for j in journal_records if j.status.upper() == "OPEN"]
+    closed_journal = [j for j in journal_records if j.status.upper() == "CLOSED"]
+    cum_pnl = 0.0
+    closed_wins = 0
+    for j in closed_journal:
+        try:
+            pnl = float(j.net_pnl_inr) if j.net_pnl_inr else 0.0
+        except ValueError:
+            pnl = 0.0
+        cum_pnl += pnl
+        if pnl > 0:
+            closed_wins += 1
+
+    realized_win_rate = round((closed_wins / len(closed_journal)) * 100.0, 1) if closed_journal else None
+    total_trades_logged = len(journal_records)
+    sla_ok = (max_delay < 60) and (avg_health >= 95.0)
+
+    return WeeklyAuditSummary(
+        report_date_ist=as_of_date_str,
+        window_start_ist=start_str,
+        weekly_eod_runs=len(eod_runs),
+        weekly_morning_runs=len(morning_runs),
+        avg_trigger_delay_sec=avg_delay,
+        max_trigger_delay_sec=max_delay,
+        avg_universe_health_pct=avg_health,
+        weekly_candidates_output=sum(r.candidates_output for r in eod_runs),
+        weekly_morning_approved=sum(r.morning_approved_count for r in morning_runs),
+        weekly_orders_executed=sum(r.orders_executed for r in morning_runs),
+        top_bottleneck_name=top_b_name,
+        top_bottleneck_count=top_b_count,
+        shadow_total_logged=len(shadow_records),
+        shadow_open_count=len(open_shadows),
+        shadow_closed_count=len(closed_shadows),
+        raw_shadow_win_rate_pct=_safe_win_rate(closed_shadows),
+        human_trade_shadow_win_rate_pct=_safe_win_rate(human_trade_shadows),
+        human_avoid_shadow_win_rate_pct=_safe_win_rate(human_avoid_shadows),
+        chain_rejected_shadow_win_rate_pct=_safe_win_rate(chain_rejected_shadows),
+        journal_open_count=len(open_journal),
+        journal_closed_count=len(closed_journal),
+        journal_realized_win_rate_pct=realized_win_rate,
+        journal_cumulative_pnl_inr=round(cum_pnl, 2),
+        graduation_trades_logged=total_trades_logged,
+        graduation_trades_target=15,
+        graduation_sla_ok=sla_ok,
+    )
+
+
+def _fmt_pct(val: Optional[float]) -> str:
+    return f"{val:.1f}%" if val is not None else "N/A (0 closed)"
+
+
+def render_weekly_markdown_report(summary: WeeklyAuditSummary) -> str:
+    lines = [
+        f"# Weekly System & Alpha Audit ({summary.report_date_ist})",
+        f"**Window:** `{summary.window_start_ist}` to `{summary.report_date_ist}` (IST)",
+        "",
+        "## 1. Operational & Scheduler SLAs",
+        f"- **EOD / Morning Runs:** {summary.weekly_eod_runs} EOD scans, {summary.weekly_morning_runs} Morning executions",
+        f"- **Cron Trigger Delay:** Avg `{summary.avg_trigger_delay_sec}s` | Max `{summary.max_trigger_delay_sec}s` (Target `< 60s`)",
+        f"- **Universe Data Health:** Avg `{summary.avg_universe_health_pct}%` (Target `>= 95.0%`)",
+        "",
+        "## 2. Weekly Funnel & Top Bottleneck",
+        f"- **EOD Candidates Output:** {summary.weekly_candidates_output}",
+        f"- **Morning Approved (`TRADE`):** {summary.weekly_morning_approved}",
+        f"- **Orders Executed:** {summary.weekly_orders_executed}",
+        f"- **Top Rejection Bottleneck:** `{summary.top_bottleneck_name}` ({summary.top_bottleneck_count} rejections)",
+        "",
+        "## 3. Counterfactual Shadow Alpha Check (All-Time)",
+        f"- **Shadow Setups Tracked:** {summary.shadow_total_logged} total ({summary.shadow_open_count} OPEN, {summary.shadow_closed_count} CLOSED)",
+        f"- **Raw Scanner Shadow Win Rate:** {_fmt_pct(summary.raw_shadow_win_rate_pct)}",
+        f"- **Human `TRADE` Shadow Win Rate:** {_fmt_pct(summary.human_trade_shadow_win_rate_pct)}",
+        f"- **Human `AVOID` Shadow Win Rate:** {_fmt_pct(summary.human_avoid_shadow_win_rate_pct)}",
+        f"- **Chain-Rejected (`SKIP_*`) Shadow Win Rate:** {_fmt_pct(summary.chain_rejected_shadow_win_rate_pct)}",
+        "",
+        "## 4. Trading Journal & Pre-Live Graduation Progress",
+        f"- **Journal Positions:** {summary.journal_open_count} OPEN, {summary.journal_closed_count} CLOSED",
+        f"- **Realized Win Rate:** {_fmt_pct(summary.journal_realized_win_rate_pct)}",
+        f"- **Cumulative Net PnL:** ₹{summary.journal_cumulative_pnl_inr:,.2f}",
+        f"- **Pre-Live Graduation Gate:** {summary.graduation_trades_logged}/{summary.graduation_trades_target} simulated trades | SLA Healthy: `{'YES' if summary.graduation_sla_ok else 'CHECK'}`",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_weekly_ntfy_bullets(summary: WeeklyAuditSummary) -> str:
+    bullets = [
+        f"• Runs & SLA: {summary.weekly_eod_runs} EOD / {summary.weekly_morning_runs} AM | Max delay {summary.max_trigger_delay_sec}s | Health {summary.avg_universe_health_pct}%",
+        f"• Funnel: {summary.weekly_candidates_output} EOD -> {summary.weekly_morning_approved} TRADE -> {summary.weekly_orders_executed} Filled",
+        f"• Top Bottleneck: {summary.top_bottleneck_name} ({summary.top_bottleneck_count})",
+        f"• Shadow Win Rate: Raw {_fmt_pct(summary.raw_shadow_win_rate_pct)} vs TRADE {_fmt_pct(summary.human_trade_shadow_win_rate_pct)} vs AVOID {_fmt_pct(summary.human_avoid_shadow_win_rate_pct)}",
+        f"• Graduation: {summary.graduation_trades_logged}/{summary.graduation_trades_target} trades | Net PnL ₹{summary.journal_cumulative_pnl_inr:,.0f}",
+    ]
+    return "\n".join(bullets)
 
 
 def diagnose_daily_dataframe(
