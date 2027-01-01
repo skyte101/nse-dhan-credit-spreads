@@ -2,3 +2,4 @@ run_date_ist,workflow_name,trigger_delay_sec,runtime_sec,universe_total,universe
 2026-12-30,eod_scan,47,22.64,242,91.74,203,1,0,0,0,0,0,0,0,0,0
 2026-12-31,morning_execute,49,0.0,0,0.0,0,0,0,0,0,0,0,0,0,0,0
 2026-12-31,eod_scan,53,16.14,242,91.74,203,1,0,0,0,0,0,0,0,0,0
+2027-01-01,morning_execute,37,0.01,0,0.0,0,0,0,0,0,0,0,0,0,0,0
